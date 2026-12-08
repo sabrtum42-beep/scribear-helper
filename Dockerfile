@@ -9,4 +9,7 @@ COPY app.py .
 USER user
 ENV PORT=7860
 EXPOSE 7860
-CMD gunicorn -b 0.0.0.0:${PORT:-7860} -w 1 --threads 4 --timeout 900 app:app
+ENV PATH="/home/user/.local/bin:${PATH}"
+# Update yt-dlp every time the server starts (Render restarts it after it sleeps),
+# so YouTube changes get picked up without redeploying.
+CMD pip install --user --no-cache-dir -q -U --pre "yt-dlp[default]" || true; exec gunicorn -b 0.0.0.0:${PORT:-7860} -w 1 --threads 4 --timeout 900 app:app
