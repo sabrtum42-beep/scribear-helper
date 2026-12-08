@@ -37,8 +37,27 @@ def err(msg, code=400):
 
 @app.route("/")
 def home():
-    return jsonify(ok=True, version=3, service="ScribeAR link helper", yt_dlp=yt_dlp.version.__version__,
+    return jsonify(ok=True, version=4, service="ScribeAR link helper", yt_dlp=yt_dlp.version.__version__,
                    cookies_loaded=bool(COOKIES))
+
+
+def fetch(url, opts):
+    """Download one link's audio into opts' folder. Returns info, or (message,) to refuse."""
+    with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info(url, download=False)
+        if info and info.get("_type") == "playlist":
+            info = next((e for e in (info.get("entries") or []) if e), None)
+            if not info:
+                return ("That link is a playlist with nothing downloadable.",)
+        try:
+            dur = float(info.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        if dur > MAX_HOURS * 3600:
+            return (f"That video is longer than {MAX_HOURS:g} hours.",)
+        if info.get("is_live"):
+            return ("Live streams can't be transcribed until they finish.",)
+        return y.process_ie_result(info, download=True)
 
 
 @app.route("/audio", methods=["GET", "OPTIONS"])
@@ -54,29 +73,35 @@ def audio():
         return err("Helper is busy, try again in a minute.", 503)
     tmp = tempfile.mkdtemp()
     try:
-        opts = {
+        # Try a few ways in turn: YouTube often breaks one (stale cookies, a client it
+        # started blocking) while another still works.
+        base = {
             "format": "bestaudio/best",
             "outtmpl": os.path.join(tmp, "src.%(ext)s"),
             "noplaylist": True, "quiet": True, "no_warnings": True,
             "socket_timeout": 30, "retries": 3,
         }
+        alt_clients = {"youtube": {"player_client": ["tv", "web_safari", "mweb"]}}
+        attempts = []
         if COOKIES:
-            opts["cookiefile"] = COOKIES
-        with yt_dlp.YoutubeDL(opts) as y:
-            info = y.extract_info(url, download=False)
-            if info and info.get("_type") == "playlist":
-                info = next((e for e in (info.get("entries") or []) if e), None)
-                if not info:
-                    return err("That link is a playlist with nothing downloadable.")
+            attempts += [{"cookiefile": COOKIES}, {}, {"cookiefile": COOKIES, "extractor_args": alt_clients}]
+        else:
+            attempts += [{}, {"extractor_args": alt_clients}]
+        info, last = None, None
+        for extra in attempts:
+            for p in glob.glob(os.path.join(tmp, "*")):
+                os.remove(p)
             try:
-                dur = float(info.get("duration") or 0)
-            except (TypeError, ValueError):
-                dur = 0
-            if dur > MAX_HOURS * 3600:
-                return err(f"That video is longer than {MAX_HOURS:g} hours.")
-            if info.get("is_live"):
-                return err("Live streams can't be transcribed until they finish.")
-            info = y.process_ie_result(info, download=True)
+                info = fetch(url, {**base, **extra})
+                break
+            except yt_dlp.utils.DownloadError as e:
+                last = e
+                if any(k in str(e) for k in ("Private video", "Video unavailable", "longer than", "Live streams")):
+                    break
+        if info is None:
+            raise last
+        if isinstance(info, tuple):
+            return err(info[0])
         src = [p for p in glob.glob(os.path.join(tmp, "src.*")) if not p.endswith(".part")]
         if not src:
             return err("Couldn't download that link (too long, private, or not a video).")
@@ -100,6 +125,8 @@ def audio():
             if COOKIES:
                 return err("YouTube is still blocking the helper even with cookies. Export fresh cookies and update the cookies.txt secret file.", 502)
             return err("YouTube is blocking the helper as a bot. Add your YouTube cookies as a cookies.txt secret file on Render.", 502)
+        if "needs to be reloaded" in m or "Requested format" in m or "nsig" in m:
+            return err("YouTube changed something the helper can't handle yet. On Render, click Manual Deploy → Restart service (it updates itself), then try again. If it still fails, export fresh cookies.", 502)
         return err("Download failed: " + m.replace("ERROR: ", "")[:300], 502)
     except Exception as e:
         shutil.rmtree(tmp, ignore_errors=True)
